@@ -1,0 +1,42 @@
+# Reproduce check: on every push, rebuild the environment from the lock file,
+# fetch and verify the data, rerun the whole analysis and render the paper.
+name: Reproduce
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.85.0
+          locked: true
+          cache: true
+
+      - name: Cache raw data (keyed on the checksum file)
+        uses: actions/cache@v4
+        with:
+          path: data/raw
+          key: cgmacros-raw-${{ hashFiles('metadata/raw-files.sha256') }}
+
+      - name: Validate CITATION.cff
+        run: pixi run cffconvert --validate -i CITATION.cff
+
+      - name: Reproduce (data -> analysis -> paper)
+        run: pixi run reproduce
+
+      - name: Upload paper and results
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-and-results
+          path: |
+            reports/paper.pdf
+            reports/paper.html
+            results/
