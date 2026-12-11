@@ -1,0 +1,25 @@
+# Data are downloaded/extracted by code and never committed (see data/README.md)
+data/raw/*
+!data/raw/README.md
+data/processed/*
+!data/processed/README.md
+data/*.zip
+# Everything in results/ is rebuilt by `pixi run analysis`
+results/figures/*
+results/tables/*
+results/numbers.json
+!results/README.md
+# Rendered report (attached to the GitHub release instead)
+reports/paper.pdf
+reports/paper.html
+reports/paper_files/
+reports/_figures/
+reports/paper.typ
+reports/.quarto/
+reports/*_cache/
+# Environments and editors
+.pixi/
+.Rhistory
+.RData
+.Rproj.user/
+.DS_Store

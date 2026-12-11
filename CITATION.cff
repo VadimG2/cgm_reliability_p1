@@ -1,0 +1,35 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite it as below."
+title: "Reliability-aware CGM biomarkers: how many days, and how sure?"
+type: software
+authors:
+  - family-names: "Gvozdev"
+    given-names: "Vadim"
+version: 1.0.0
+date-released: "2026-12-11"
+license: MIT
+repository-code: "https://github.com/VadimG2/cgm_reliability_p1"
+keywords:
+  - continuous glucose monitoring
+  - reliability
+  - intraclass correlation
+  - functional data analysis
+  - Wasserstein
+  - reproducibility
+references:
+  - type: data
+    title: "CGMacros: a scientific dataset for personalized nutrition and diet monitoring"
+    version: "1.0.0"
+    doi: "10.13026/3z8q-x658"
+    publisher:
+      name: PhysioNet
+    year: 2025
+    authors:
+      - family-names: "Gutierrez-Osuna"
+        given-names: "Ricardo"
+      - family-names: "Kerr"
+        given-names: "David"
+      - family-names: "Mortazavi"
+        given-names: "Bobak"
+      - family-names: "Das"
+        given-names: "Anurag"
