@@ -8,6 +8,7 @@ data/*.zip
 results/figures/*
 results/tables/*
 results/numbers.json
+results/runtime.csv
 !results/README.md
 # Rendered report (attached to the GitHub release instead)
 reports/paper.pdf
