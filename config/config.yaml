@@ -1,0 +1,57 @@
+# All analysis settings live here, not in the code.
+seed: 2026
+
+data:
+  raw_dir: data/raw/CGMacros            # extracted CSVs (read-only, never edited)
+  local_zip: data/cgmacros.zip          # optional: reduced zip submitted with the project (CSV files only)
+  physionet_zip_url: https://physionet.org/files/cgmacros/1.0.0/CGMacros_dateshifted365.zip
+  physionet_zip_sha256: 05c8b0e6f1a2757050aced55ce4bf6ab2ac9b30f2fd8ca193056812d9c621d4d
+  checksums: metadata/raw-files.sha256
+
+cgm:
+  sensor_column: "Dexcom GL"            # Dexcom G6 Pro; Libre is not used
+  native_period_min: 5                  # native sampling interval of the Dexcom sensor
+  readings_per_day: 288
+  min_day_coverage: 0.70                # a day is valid with >= 70% of its 288 readings
+  min_valid_days: 8                     # participants with fewer valid days are excluded (excludes 007)
+  tir_low: 70
+  tir_high: 180
+  floor_mgdl: 40                        # sensor reporting limits (readings at the limits are censored)
+  ceiling_mgdl: 400
+  quantile_grid: [0.01, 0.99, 99]       # tau from 0.01 to 0.99, 99 points
+
+hba1c_groups:                           # ADA cut-offs, HbA1c in %
+  prediabetes: 5.7
+  diabetes: 6.5
+
+eda:
+  bootstrap_B: 1000                     # participant bootstrap for one-day ICCs and group mean bands
+  example_window_hours: [55, 58]        # fig 1: hours after midnight of the first record day (day 3, 07:00-10:00)
+
+subsample:
+  reliability_reps: 300                 # random draws (one subset per person) for empirical reliability
+  typical_days: 9                       # days per person used in the theoretical agreement curve
+
+reliability:
+  target: 0.80                          # pre-specified reliability target R*
+  days: [1, 2, 3, 4]                    # numbers of days d used for an estimate
+  bootstrap_B: 500                      # participant bootstrap replicates
+  random_partitions: 10                 # random groupings of days per replicate
+  max_lag: 8                            # largest calendar lag (days) in the lag-dependence check
+  n_components: 3                       # MFPCA eigenfunctions reported per level
+
+intervals:
+  level: 0.95
+  folds: 5                              # cross-validation folds by participant (stratified by group)
+  prior_grid_points: 81                 # grid for the person's log variance (+-4 prior SD)
+  prior_grid_points_step04: 161         # finer grid used in step 04 (as in the original Python step)
+  prior_grid_sd: 4                      # grid half-width in prior SD units
+  t_df_bounds: [2.5, 200]               # Student-t df for C2-t is clipped to this range
+
+ladder:
+  equal_days: 2                         # days per person in scenario equal2
+  max_days: 9                           # scenario unequal: d_i ~ Uniform{1..max_days}, capped at own days
+  n_fpc: 2                              # FPCA scores of the quantile function in M3
+  unequal_reps: 100                     # scenarios with person-specific monitoring length
+  equal2_reps: 30
+  bootstrap_B: 2000
