@@ -1,0 +1,438 @@
+---
+title: "Reliability-aware CGM biomarkers: how many days, and how sure?"
+author:
+  - name: Vadim Gvozdev
+    affiliations:
+      - name: MBZUAI
+date: today
+abstract: |
+  A biomarker computed from a few days of continuous glucose monitoring (CGM) estimates a person's habitual glycaemia with an error that depends on how many days were recorded and on how much that person's days differ. We ask whether this error can be built into the biomarker itself. Using `r A <- jsonlite::read_json("../results/numbers.json", simplifyVector = TRUE); A$data$valid_days_total` days from `r A$data$n_analysed` adults with normoglycaemia, prediabetes or type 2 diabetes (CGMacros, Dexcom G6 Pro), we estimate the reliability of conventional metrics and of the whole glucose distribution, check the assumptions behind the usual reliability formulas, and construct reliability-adjusted values with 95% intervals that are evaluated against each person's held-out days. One day is enough to reach a pre-specified reliability of `r sprintf("%.2f", A$reliability_mfpca$target)` for mean glucose, time in range and the distribution, whereas SD needs `r A$reliability_mfpca$reliability[["SD"]]$dstar` days and CV `r A$reliability_mfpca$reliability[["CV (%)"]]$dstar`. Consecutive days are more alike than distant days, so the Spearman–Brown formula is optimistic for glucose level. Intervals built on one common day-to-day variance are too wide for stable people and too narrow for variable ones; partial pooling of person-specific variances and a multiplier calibrated on other participants restore coverage close to 95% with a smaller stable–variable gap, for scalar metrics and for a simultaneous band around the whole distribution. Adjustment does not change the association with HbA1c. We conclude that a CGM biomarker should be reported as a value with a calibrated interval, the number of days and its reliability.
+bibliography: references.bib
+execute:
+  echo: false
+  warning: false
+  message: false
+number-sections: true
+tbl-colwidths: false
+format:
+  typst:
+    papersize: a4
+    margin:
+      x: 2.2cm
+      y: 2.2cm
+    fontsize: 11pt
+    citeproc: true
+    fig-format: png
+    include-in-header:
+      - text: |
+          #show table: set text(size: 9pt)
+  html:
+    embed-resources: true
+    toc: true
+    fig-format: png
+---
+
+```{r}
+#| label: locale
+#| include: false
+# En dashes and other non-ASCII characters in generated text need a UTF-8 locale; this runs in its own
+# chunk so that later chunks are parsed after the switch (no-op where the locale is already UTF-8).
+if (!l10n_info()[["UTF-8"]]) invisible(tryCatch(Sys.setlocale("LC_CTYPE", "C.UTF-8"), warning = function(w) NULL))
+```
+
+```{r}
+#| label: setup
+#| include: false
+# Everything quoted in this paper is read from results/ (written by scripts/01-08) when the
+# document renders; nothing is typed by hand.
+suppressPackageStartupMessages({ library(jsonlite); library(knitr); library(data.table) })
+N <- read_json("../results/numbers.json", simplifyVector = TRUE)
+CFG <- yaml::read_yaml("../config/config.yaml")                               # analysis settings
+tab <- function(name) fread(file.path("../results/tables", name))
+# Typst may not read files outside the folder of the document, so each figure is copied from
+# results/figures/ into reports/_figures/ (a rebuildable copy, not committed) when the paper renders.
+fig <- function(name) {
+  dir.create("_figures", showWarnings = FALSE)
+  stopifnot(file.copy(file.path("../results/figures", name), file.path("_figures", name), overwrite = TRUE))
+  file.path("_figures", name)
+}
+f <- function(x, d = 2) formatC(as.numeric(x), format = "f", digits = d)     # fixed decimals
+pc <- function(x, d = 0) paste0(f(100 * as.numeric(x), d), "%")               # proportion as percent
+rng <- function(x, d = 2) paste0(f(min(x), d), "–", f(max(x), d))           # range "a–b"
+big <- function(x) format(as.numeric(x), big.mark = ",", scientific = FALSE)
+
+# metric labels as written by the pipeline
+MG <- "Mean glucose"; SD <- "SD"; CV <- "CV (%)"; TIR <- "TIR 70-180 (%)"; TAR <- "TAR >180 (%)"
+TBR <- "TBR <70 (%)"; DIST <- "Distribution (W2)"
+interval_metrics <- c(MG, SD, CV, TIR, TAR)
+
+D <- N$data
+C <- CFG$cgm
+ndays <- as.integer(names(D$days_per_person))                                 # days per person (8, 9)
+days_rng <- paste0(min(ndays), "–", max(ndays))
+dmax <- max(unlist(CFG$reliability$days))
+icc <- as.data.table(N$eda$icc_table)
+ICC <- function(m, col = "icc") icc[metric == m][[col]]
+REL <- N$reliability_mfpca$reliability
+MF <- N$reliability_mfpca$mfpca
+SUB <- N$subsample
+PV <- N$person_variance$d4
+CAL <- N$calibration
+BAND <- N$distribution_band
+LAD <- N$ladder
+
+# a few counts that numbers.json does not hold, computed here from the processed data of step 01
+native <- fread("../data/processed/native_readings.csv", select = "glucose")
+n_noninteger <- sum(abs(native$glucose - round(native$glucose)) > 1e-6)
+daily <- fread("../data/processed/daily_metrics.csv")
+tbr_days <- daily[, .(k = sum(tbr > 0)), by = sid]
+n_never_low <- sum(tbr_days$k == 0)
+n_low3 <- sum(tbr_days$k >= 3)
+
+# ranges over tables
+covvar <- rbindlist(lapply(interval_metrics, function(m) as.data.table(SUB$coverage_by_variability_d2[[m]])))
+calS <- tab("calibration_summary.csv")
+pvS <- tab("person_variance_summary.csv")
+bandS <- tab("distribution_band_summary.csv")
+qcal <- tab("calibration_qcal.csv")
+tails <- tab("tails.csv")
+```
+
+# Introduction
+
+Continuous glucose monitoring (CGM) sensors measure interstitial glucose every few minutes for ten days or more. Summaries such as mean glucose, the standard deviation (SD) and coefficient of variation (CV) of glucose, and the percentage of time in, above and below the range 70–180 mg/dL (TIR, TAR, TBR) have consensus definitions and targets [@battelino2019] and are increasingly used as *digital biomarkers*: person-level numbers that enter clinical decisions, trials and regression models.
+
+Every such number is computed from a finite number of days, and days differ because of meals, activity, sleep and the sensor. A CV of 30% from two days and a CV of 30% from fourteen days are not equally trustworthy, yet they are reported in the same way. The usual response is a design rule: wear the sensor long enough, for example 14 days with at least 70% of data [@battelino2019; @riddlesworth2018]. Such a rule is about a study. It does not say how precise the value of one particular person is, and it does not help when wear time differs between people.
+
+This paper asks whether the uncertainty caused by a finite monitoring duration can be incorporated directly into the definition and interpretation of CGM biomarkers. We start from classical reliability theory, check its assumptions on real data, and extend it in three directions: (i) a reliability-adjusted value with a person-specific 95% interval whose coverage is checked against the person's own held-out days; (ii) the same for the whole glucose distribution, with a simultaneous band; and (iii) a check of whether adjustment changes the association between CGM and HbA1c. Throughout, we compare conventional metrics with the distributional representation and report negative results as well as positive ones.
+
+# Research problem
+
+Let $Y_{ij}$ be a daily biomarker (for example the mean glucose of day $j$) of person $i$, $i = 1, \dots, n$, $j = 1, \dots, n_i$. The working model is the one-way random-effects model
+$$
+Y_{ij} = \mu + b_i + e_{ij}, \qquad b_i \sim (0, \sigma_b^2), \qquad e_{ij} \sim (0, \sigma_e^2),
+$$ {#eq-model}
+with $b_i$ and $e_{ij}$ independent. The *habitual value* of person $i$ is $\theta_i = \mu + b_i$, and the biomarker from $d$ days is the mean $\bar Y_{i,d}$ of those days. Its reliability, the share of its variance that is due to stable between-person differences, is
+$$
+R_d = \frac{\sigma_b^2}{\sigma_b^2 + \sigma_e^2/d} = \frac{d\rho}{1 + (d-1)\rho}, \qquad \rho = \frac{\sigma_b^2}{\sigma_b^2 + \sigma_e^2},
+$$ {#eq-sb}
+where $\rho$ is the one-day intraclass correlation (ICC); the second form is the Spearman–Brown formula [@spearman1910; @brown1910]. Model (@eq-model) makes three assumptions that matter here: days of a person are exchangeable and independent given $b_i$, and all people share one day-to-day variance $\sigma_e^2$.
+
+We address four questions. (1) How reliable is one day, and how many days $D^*$ are needed to reach a reliability target $R^*$ fixed in advance? (2) Do the assumptions hold, in particular for consecutive days, which is how monitoring is always done? (3) Can each person's biomarker carry an interval whose coverage is close to 95% for every kind of person, not only on average, for scalar metrics and for the whole distribution? (4) Does adjustment change the association with HbA1c?
+
+Because $\theta_i$ is never observed, we need an observable target. We use the mean of the person's *other* days, disjoint from the $d$ days used for the estimate, so that coverage is testable and is not inflated by reusing days.
+
+# Related work
+
+**Monitoring duration.** @riddlesworth2018 correlated CGM metrics from shorter windows with those of a full three months and concluded that 14 days estimate three-month metrics well, with weaker agreement for time below 70 mg/dL; this underlies the 14-day recommendation of the consensus [@battelino2019]. @camerlingo2022 argued that such correlation-based rules have limitations and proposed an analytical alternative for time in range. These studies give a duration for a study design, not an uncertainty statement for an individual value.
+
+**Reliability.** The forms of the ICC are reviewed by @shrout1979, and @koo2016 give common interpretation thresholds (0.75–0.90 "good"), which motivate our target $R^* = `r f(CFG$reliability$target)`$. @xu2021 generalized reliability to objects compared through distances, which covers the Wasserstein distance between distributions used below.
+
+**Functional and distributional CGM.** @matabuena2021glucodensities proposed representing a CGM record by its glucose distribution rather than by a few summaries, and @matabuena2026multilevel extended multilevel models to such distributional data. @matabuena2023reproducibility estimated functional ICCs of six-day CGM profiles in 581 adults and found low day-to-day reproducibility of the time-of-day profile. Multilevel functional principal component analysis (MFPCA) separates between-person and between-day variation of curves [@di2009; @crainiceanu2024].
+
+**Shrinkage and calibration.** We shrink not only each person's mean but also their day-to-day *variance* towards a prior, the empirical-Bayes idea of moderated variances [@smyth2004], and calibrate interval widths on other people, in the spirit of distribution-free predictive inference [@lei2018].
+
+**The dataset.** CGMacros [@das2025; @physionet2025] has been used to study inferential validity across two simultaneously worn sensors [@tekwe2026], and an audit showed that its one-minute Libre series is an interpolation of the native readings [@saha2026], which matters for @sec-data.
+
+# Data and methods
+
+## Data {#sec-data}
+
+CGMacros contains `r D$n_participants` adults who wore a Dexcom G6 Pro (native readings every 5 minutes) and a FreeStyle Libre Pro (every 15 minutes) at the same time for about ten days, with meal logs and laboratory measurements [@das2025]. We use the Dexcom sensor only, because its sampling is finer and one device keeps device differences out of the day-to-day variation.
+
+The released files store both sensors on a one-minute grid, and between native readings the stored values lie on straight lines (@fig-interp): most rows are interpolations, as reported for the Libre series by @saha2026. Using them would count five times too many Dexcom readings and hide gaps. Because the sensor reports whole mg/dL, native readings are the only points that are always integers, so within each contiguous run of non-missing rows we keep the 5-minute phase with the most integer values. This recovers `r big(D$n_native_readings_all)` native readings, on which all biomarkers are computed.
+
+```{r}
+#| label: fig-interp
+#| fig-cap: "Three hours of participant 001. Lines: the one-minute rows stored in the released file; points: the native sensor readings recovered from them (Dexcom every 5 minutes, Libre every 15 minutes). Between native readings the file contains straight-line interpolations."
+#| fig-alt: "Line chart of glucose against clock time from 07:00 to 10:00 for one participant. Two sensors are shown, Dexcom in blue and Libre in orange. Each sensor's stored one-minute series is a line connecting its native readings, which are drawn as points; Dexcom points are 5 minutes apart and Libre points 15 minutes apart, and the lines between points are straight."
+#| out-width: "100%"
+include_graphics(fig("fig1_interpolation.png"))
+```
+
+The functional unit is the calendar day (00:00–24:00) and the independent unit is the participant: every resampling and cross-validation step resamples participants, never days. A day is *valid* with at least `r pc(C$min_day_coverage)` of its `r C$readings_per_day` expected readings, which removes the partial first and last days. Requiring at least `r C$min_valid_days` valid days excludes participant `r sprintf("%03d", D$excluded)` (one valid day), leaving `r D$n_analysed` participants and `r D$valid_days_total` days (`r D$days_per_person[["9"]]` people with nine days, `r D$days_per_person[["8"]]` with eight). Within valid days `r f(D$missing_slots_in_valid_days_pct, 2)`% of slots are missing; they are filled linearly for clock-time curves only. `r D$readings_at_floor` and `r D$readings_at_ceiling` readings sit at the sensor limits of `r C$floor_mgdl` and `r C$ceiling_mgdl` mg/dL. Groups are defined by HbA1c with the American Diabetes Association cut-offs `r CFG$hba1c_groups$prediabetes`% and `r CFG$hba1c_groups$diabetes`% (the values are percentages, although the data dictionary says mmol/mol; @tbl-participants).
+
+```{r}
+#| label: tbl-participants
+#| tbl-cap: "Participants analysed. Mean (SD) unless stated; groups defined by HbA1c with the American Diabetes Association cut-offs (@sec-data)."
+p <- tab("participants.csv")
+kable(data.frame(
+  Group = p$group, n = p$n, Female = p$female_n,
+  `Age (years)` = p$age, `BMI (kg/m²)` = p$bmi, `HbA1c (%)` = p$hba1c,
+  `Valid days (per person)` = sprintf("%d (%d–%d)", p$valid_days, p$valid_days_min, p$valid_days_max),
+  check.names = FALSE), align = "lrrrrrr")
+```
+
+## Biomarkers
+
+For each valid day we compute six conventional metrics from the native readings: mean glucose, SD, CV ($100\,\mathrm{SD}/\mathrm{mean}$), TIR (`r C$tir_low`–`r C$tir_high` mg/dL), TAR (> `r C$tir_high`) and TBR (< `r C$tir_low`). The distributional biomarker of a day is its empirical quantile function $Q_{ij}(\tau)$ on the grid $\tau = 0.01, 0.02, \dots, 0.99$. The biomarker of $d$ days is the mean of the daily values; for quantile functions this mean is the Wasserstein-2 barycentre of the days. Both representations weight days equally and are directly comparable; the squared Wasserstein-2 distance is the mean squared difference of quantile functions over the grid.
+
+## Reliability and the number of days
+
+Variance components of model (@eq-model) are estimated per metric by the ANOVA method for unbalanced data [@searle1992]: $\hat\sigma_e^2$ is the within-person mean square, $\hat\sigma_b^2 = \max\{(\mathrm{MSB} - \mathrm{MSW})/n_0, 0\}$ with $n_0 = (N - \sum_i n_i^2/N)/(n-1)$. For the distribution we apply the estimator at every $\tau$ and sum over the grid, so the distributional ICC $\rho_W = \sum_\tau \sigma_b^2(\tau) / \sum_\tau \{\sigma_b^2(\tau) + \sigma_e^2(\tau)\}$ is a ratio of Wasserstein-type variances [@xu2021]. Confidence intervals come from a participant bootstrap (people drawn with replacement with all their days; `r big(CFG$eda$bootstrap_B)` replicates). ICCs are computed for the whole cohort and within each HbA1c group.
+
+The number of days needed is $D^* = \lceil R^*/(1-R^*) \cdot (1-\hat\rho)/\hat\rho \rceil$, the inverse of (@eq-sb), with $R^* = `r f(N$reliability_mfpca$target)`$. Because everyone has `r days_rng` days, duration does not vary naturally in this cohort, so we *subsample* days: the empirical reliability of $d$-day averages ($d = 1, \dots, `r dmax`$) is the ICC of non-overlapping $d$-day block means, with blocks formed from *random* groupings of a person's days (`r CFG$reliability$random_partitions` partitions) or from *consecutive* days (every starting offset that leaves two full blocks per person). If days are exchangeable, both match Spearman–Brown. Intervals use `r CFG$reliability$bootstrap_B` bootstrap replicates.
+
+## Are days independent?
+
+Model (@eq-model), the Spearman–Brown formula and moment-based MFPCA all assume that the covariance between two days of a person does not depend on how far apart they are. To check this, we average the inner product $\langle x_{ia}, x_{ib}\rangle$ of centred daily objects (scalar, quantile function or 288-point clock-time curve) over all pairs of days of the same person that are $L$ calendar days apart, and divide by the total variance $\mathrm{tr}\,K_X$. Under exchangeability this ratio is flat in $L$ and equals the (functional) ICC.
+
+We also fit MFPCA by the method of moments [@di2009; @crainiceanu2024] to daily clock-time curves and quantile functions: $X_{ij}(t) = \mu(t) + U_i(t) + W_{ij}(t)$, where $K_U$ is the average cross-product of *different* days of the same person, $K_W = K_X - K_U$, and the functional ICC is $\mathrm{tr}\,K_U / \mathrm{tr}\,K_X$. No smoothing is used, because readings are dense and almost noise-free; the estimated $K_W$ had no negative eigenvalues.
+
+## Reliability-adjusted value and its interval
+
+For a person with $d$ observed days, the reliability-adjusted value is the best linear predictor of $\theta_i$,
+$$
+\hat\theta_i = \hat\mu + w\,(\bar Y_{i,d} - \hat\mu), \qquad w = \frac{d\hat\sigma_b^2}{d\hat\sigma_b^2 + \hat\sigma_e^2},
+$$ {#eq-shrink}
+so the shrinkage weight *is* the reliability of the $d$-day mean. The target is the mean $\bar Y_{i,\mathrm{ref}}$ of the person's other $r = n_i - d$ days. Under (@eq-model), $\bar Y_{i,\mathrm{ref}} - \hat\theta_i$ has variance $(1-w)\sigma_b^2 + \sigma_e^2/r$, which gives method **A**, $\hat\theta_i \pm 1.96\{(1-w)\hat\sigma_b^2 + \hat\sigma_e^2/r\}^{1/2}$, with one common $\sigma_e^2$. Parameters are always estimated without the person (leave-one-participant-out in the first comparisons, then `r CFG$intervals$folds`-fold cross-validation by participant, stratified by group). For each person and $d$ we evaluate every subset of $d$ days (random) or every block of $d$ consecutive days, and average coverage within the person and then over people. Fairness is measured by the *gap* between coverage in the most stable and the most variable third of participants (by their own day-to-day SD).
+
+People differ in how variable their days are, so we compared four person-specific variances $\sigma_{e,i}^2$:
+
+* **B** uses the sample variance $s_i^2$ of the person's $d$ days with the normal quantile, and **Bt** the same with a $t_{d-1}$ quantile ($d \ge 2$).
+* **C1**, empirical-Bayes partial pooling. On training people, $\log\sigma_{e,i}^2 \sim N(m, \tau^2)$ is fitted by moments, using that $\log s_i^2 - \{\psi(\nu/2) - \log(\nu/2)\}$ is unbiased for $\log\sigma_{e,i}^2$ with variance $\psi'(\nu/2)$ ($\nu = n_i - 1$). A new person's prior is updated with their $d$ days ($\nu s^2/\sigma^2 \sim \chi^2_\nu$) on a grid, and the interval is the central 95% of the posterior predictive, a normal mixture, so uncertainty about the variance widens it. (The inverse-gamma prior of @smyth2004 did not fit: the spread of $\log\sigma^2$ was too large for it to have a finite mean.)
+* **C2**, as C1 but with a prior mean quadratic in the person's level (from the same $d$ days), because variability rises with glucose; even $d = 1$ then gives an individual variance.
+
+C1 and C2 use the posterior mean of $\sigma_{e,i}^2$ in the weight. **C2-t** uses Student-$t$ mixture components for heavy tails. **C2-cal** multiplies the C2 half-width $h_i$ by $q$, the participant-weighted 95% quantile of $|\bar Y_{i,\mathrm{ref}} - \hat\theta_i| / h_i$ over all subsets of the *training* participants, separately for each $d$ and way of choosing days ($q \approx 1$ if C2 is right). Like split-conformal prediction [@lei2018] this is model-free, but the training people both fit C2 and give $q$, which makes $q$ mildly optimistic. TBR is left out of these models: most of its days are zero, which a normal model cannot describe.
+
+## A simultaneous band for the distribution
+
+The distributional biomarker is adjusted with one weight so that it remains a monotone quantile function: $\hat Q_i(\tau) = \hat\mu(\tau) + w\{\bar Q_{i,d}(\tau) - \hat\mu(\tau)\}$ with $w = dS_B/(dS_B + k_iS_E)$, where $S_B = \sum_\tau\hat\sigma_b^2(\tau)$ and $S_E = \sum_\tau\hat\sigma_e^2(\tau)$. The band has shape $s_i(\tau) = \{(1-w)\hat\sigma_b^2(\tau) + k_i\hat\sigma_e^2(\tau)/r\}^{1/2}$, wider where people and days differ more. The scale $k_i$ is 1 for a common scale (A) or, for C2, the posterior mean of the person's Wasserstein day-to-day variance (partially pooled as above) divided by its population mean. A statement about a whole distribution requires *simultaneous* coverage, i.e. the reference quantile function must lie inside the band at every $\tau$ [@crainiceanu2024]. We compare a naive pointwise band $\hat Q_i \pm 1.96\,s_i$ (**A-pw**) with bands whose multiplier is the training-set 95% quantile of $\max_\tau |Q_{i,\mathrm{ref}}(\tau) - \hat Q_i(\tau)|/s_i(\tau)$, for the common scale (**A-cal**) and the person-specific scale (**C2-cal**). Evaluation follows the scalar case (`r CFG$intervals$folds`-fold cross-validation, all subsets, thirds of own Wasserstein variance).
+
+## Association with HbA1c
+
+To see whether adjustment changes a population-level conclusion, we predict HbA1c with a ladder of linear models: **M1** age, sex and BMI; **M2** = M1 + mean glucose and CV; **M3** = M1 + the first two functional principal component scores of the person's quantile function. CGM predictors enter raw or adjusted, with a common variance (adj-A) or the person-specific C2 variance (adj-C2, M2 only). Performance is the leave-one-participant-out $R^2$, with everything estimated on the training people only. We compare three wear scenarios: all `r days_rng` days; `r CFG$ladder$equal_days` consecutive days for everyone (`r CFG$ladder$equal2_reps` repetitions); and $d_i \sim \mathrm{Uniform}\{1,\dots,`r CFG$ladder$max_days`\}$ consecutive days from a random start (`r CFG$ladder$unequal_reps` repetitions), which mimics unequal wear. For all days we give participant-bootstrap intervals (`r big(CFG$ladder$bootstrap_B)` replicates, predictions held fixed).
+
+## Software and reproducibility
+
+All analyses are in R (versions in the appendix); every setting (seed `r CFG$seed`, thresholds, grids, folds, bootstrap sizes) is in one configuration file. Scripts write all numbers to `results/`, and this paper reads them when it renders. The analysis was first written in Python and ported to R; deterministic quantities agree to rounding error.
+
+# Results
+
+## One day is reliable for level, not for variability
+
+Mean daily glucose is `r f(N$eda$group_mean_daily_glucose$Normoglycemic, 0)`, `r f(N$eda$group_mean_daily_glucose$Prediabetes, 0)` and `r f(N$eda$group_mean_daily_glucose$T2D, 0)` mg/dL in the normoglycaemic, prediabetes and T2D groups (@fig-groupcurves in the appendix). Level metrics are reliable from a single day (@fig-icc, @tbl-icc): the ICC is `r f(ICC(MG))` for mean glucose, `r f(ICC(TIR))` for TIR, `r f(ICC(TAR))` for TAR and `r f(ICC(DIST))` for the whole distribution. Variability is less reliable: `r f(ICC(SD))` for SD and `r f(ICC(CV))` (95% CI `r f(ICC(CV, "lo"))`–`r f(ICC(CV, "hi"))`) for CV. Along the distribution, reliability is highest near the median (`r f(N$eda$icc_tau_at[["0.5"]])`) and lower in the tails (`r f(N$eda$icc_tau_at[["0.05"]])` at $\tau = 0.05$), which depend on rarer events. In Wasserstein distance, two people are typically about twice as far apart as two days of one person (medians `r f(N$eda$W2_between_persons_median, 1)` and `r f(N$eda$W2_between_days_same_person_median, 1)` mg/dL).
+
+TBR is a special case. `r f(ICC(TBR, "zero_days_pct"), 0)`% of days have TBR = 0 and `r n_never_low` of `r D$n_analysed` people never go below 70 mg/dL on any valid day; its ICC is `r f(ICC(TBR))`, which would imply `r ICC(TBR, "days_for_target")` days to reach $R^*$. This reflects a misfitting model rather than a real requirement.
+
+Reliability is a property of a population, not only of a metric. Within each HbA1c group, where people are more alike, the ICCs of all metrics except TBR are lower than in the pooled cohort, for example `r rng(unlist(icc[metric == TIR, .(icc_Normoglycemic, icc_Prediabetes, icc_T2D)]))` for TIR and `r rng(unlist(icc[metric == CV, .(icc_Normoglycemic, icc_Prediabetes, icc_T2D)]))` for CV (@tbl-icc).
+
+```{r}
+#| label: fig-icc
+#| fig-cap: "One-day reliability. (A) One-day ICC of each biomarker in the pooled cohort with 95% participant-bootstrap intervals; the distribution (black) uses the Wasserstein-type ICC. (B) ICC of the daily quantile function at each probability level τ."
+#| fig-alt: "Two panels. Panel A is a dot plot with confidence intervals of the one-day ICC for seven biomarkers; mean glucose, TIR, TAR and the distribution are high, SD is lower, CV lower still, and TBR is close to zero. Panel B is a line plot of the ICC of the quantile function against the probability level tau; it is highest in the middle of the distribution and drops in both tails, most in the lower tail."
+#| out-width: "100%"
+include_graphics(fig("fig3_icc.png"))
+```
+
+```{r}
+#| label: tbl-icc
+#| tbl-cap: "Reliability of each biomarker. One-day ICC with 95% participant-bootstrap CI in the pooled cohort and within HbA1c groups (N, P, T2D); share of days equal to zero; days needed for the target R\\* (D\\*, with 95% bootstrap range); reliability of a 4-day average predicted by Spearman–Brown (SB) and observed for random and consecutive days."
+rc <- tab("reliability_curves.csv")
+rel4 <- dcast(rc[d == 4], feature ~ curve, value.var = "estimate")
+dr <- unique(rc[, .(feature, dstar_lo, dstar_hi)])
+t2 <- merge(icc, rel4, by.x = "metric", by.y = "feature", all.x = TRUE, sort = FALSE)
+t2 <- merge(t2, dr, by.x = "metric", by.y = "feature", all.x = TRUE, sort = FALSE)
+metric_order <- icc$metric
+t2 <- t2[match(metric_order, t2$metric)]
+na_dash <- function(x) ifelse(is.na(x), "–", x)
+kable(data.frame(
+  Biomarker = sub(" \\(%\\)", "", sub("70-180", "70–180", t2$metric)),
+  `ICC (95% CI)` = sprintf("%.2f (%.2f–%.2f)", t2$icc, t2$lo, t2$hi),
+  `Within groups N / P / T2D` = sprintf("%.2f / %.2f / %.2f", t2$icc_Normoglycemic, t2$icc_Prediabetes, t2$icc_T2D),
+  `Zero days` = na_dash(ifelse(is.na(t2$zero_days_pct), NA, sprintf("%.0f%%", t2$zero_days_pct))),
+  `D* (range)` = ifelse(is.na(t2$dstar_lo), as.character(t2$days_for_target),
+                sprintf("%d (%s–%s)", t2$days_for_target, ceiling(t2$dstar_lo), ceiling(t2$dstar_hi))),
+  `d = 4: SB / random / consec.` = na_dash(ifelse(is.na(t2$SB), NA, sprintf("%.2f / %.2f / %.2f", t2$SB, t2$random, t2$consecutive))),
+  check.names = FALSE), align = "llcrcc")
+```
+
+## How many days?
+
+With the pre-specified target $R^* = `r f(N$reliability_mfpca$target)`$, one day suffices for mean glucose, TIR, TAR and the distribution, SD needs `r REL[[SD]]$dstar` days and CV `r REL[[CV]]$dstar` (bootstrap range `r ceiling(REL[[CV]]$dstar_ci[1])`–`r REL[[CV]]$dstar_ci[2]`; @fig-days, @tbl-icc). For randomly grouped days, empirical reliability follows the Spearman–Brown curve closely; consecutive days carry less information for level. Four consecutive days of mean glucose have reliability `r f(REL[[MG]]$consecutive_d4)` (95% CI `r f(REL[[MG]]$consecutive_d4_lo)`–`r f(REL[[MG]]$consecutive_d4_hi)`), against `r f(REL[[MG]]$SB_d4)` predicted and `r f(REL[[MG]]$random_d4)` for random days. At $d = 4$ the shortfall below Spearman–Brown is `r rng(sapply(c(MG, TIR, TAR, DIST), function(m) REL[[m]]$SB_d4 - REL[[m]]$consecutive_d4), 3)` for the four level biomarkers, `r f(REL[[CV]]$SB_d4 - REL[[CV]]$consecutive_d4, 3)` for CV and `r f(REL[[SD]]$SB_d4 - REL[[SD]]$consecutive_d4, 3)` for SD. Each difference lies inside its bootstrap interval, but the pattern is consistent. It does not change $D^*$, because level metrics are far above the target, but it matters for the intervals below.
+
+```{r}
+#| label: fig-days
+#| fig-cap: "Reliability of a d-day average versus d. Dashed line and grey band: Spearman–Brown prediction from the one-day ICC (independent days) with 95% participant-bootstrap band; blue: empirical reliability of randomly grouped days; orange: consecutive days; green line: the pre-specified target R\\*. D\\* is the number of days needed to reach the target."
+#| fig-alt: "Six small line charts, one per biomarker (mean glucose, SD, CV, TIR, TAR, distribution), showing reliability against the number of days averaged, with a horizontal line at the target. The Spearman-Brown curve and the random-day curve almost coincide in all panels. For mean glucose, TIR, TAR and the distribution, the consecutive-day curve lies slightly below the other two at three and four days. The level metrics are above the target from the first day, SD reaches it at two days and CV at three."
+#| out-width: "100%"
+include_graphics(fig("fig4_reliability_curves.png"))
+```
+
+## Days are not independent for level, but are for daily shape
+
+@fig-lag explains this pattern. For daily clock-time curves, the covariance of two days of a person is flat in their distance (`r f(MF$curves$lag[["1"]])` at a lag of one day, `r f(MF$curves$lag[["6"]])` at six) and equals the functional ICC. For quantile functions it falls from `r f(MF$quantiles$lag[["1"]])` to `r f(MF$quantiles$lag[["6"]])`, and for mean glucose from `r f(N$reliability_mfpca$lag_mean_glucose[["1"]])` to `r f(N$reliability_mfpca$lag_mean_glucose[["6"]])` (one-day ICC `r f(REL[[MG]]$icc1)`). A person's glucose *level* drifts slowly over the wear period, whereas the *timing* of the daily profile does not depend on the distance between days.
+
+```{r}
+#| label: fig-lag
+#| fig-cap: "Covariance of two days of the same person, as a share of the total variance, by the number of calendar days between them, with 95% participant-bootstrap bands. Dashed: the functional ICC, the value expected if days were exchangeable. Left: daily clock-time curves; right: daily quantile functions."
+#| fig-alt: "Two line charts with the lag in days on the x axis. Left, for clock-time curves, the line is flat and lies on the dashed reference line. Right, for quantile functions, the line starts above the dashed reference line at lag one and declines below it at larger lags; the bootstrap band widens at large lags."
+#| out-width: "100%"
+include_graphics(fig("fig5_lag_dependence.png"))
+```
+
+MFPCA makes the contrast between the two functional representations explicit (@fig-mfpca). The functional ICC is `r f(MF$curves$ficc)` (95% CI `r f(MF$curves$ficc_ci[1])`–`r f(MF$curves$ficc_ci[2])`) for clock-time curves but `r f(MF$quantiles$ficc)` (`r f(MF$quantiles$ficc_ci[1])`–`r f(MF$quantiles$ficc_ci[2])`) for quantile functions. Between people, one component explains `r pc(MF$curves$pveU[1])` of the curve variance (overall level, with a larger morning peak at higher levels); within people, the variance is spread over many components (`r pc(MF$curves$pveW[1])`, `r pc(MF$curves$pveW[2])`, `r pc(MF$curves$pveW[3])`) that shift and resize the peaks after meals. A person's days are stable in *how much* time glucose spends at each level, but not in *when*, which favours the distribution over the clock-time curve as a person-level biomarker.
+
+```{r}
+#| label: fig-mfpca
+#| fig-cap: "Multilevel FPCA of daily clock-time curves. Each panel shows the mean curve (grey) plus and minus two standard deviations of one eigenfunction; titles give the share of variance at that level. Top: between participants; bottom: between days of the same participant."
+#| fig-alt: "Six panels of glucose against clock time. Top row, between persons: the first component, which explains most of the variance, shifts the whole curve up or down with a larger morning peak; the second and third components change the height and timing of the morning peak. Bottom row, between days: three components of similar size move and resize the post-breakfast, post-lunch and evening peaks."
+#| out-width: "92%"
+include_graphics(fig("fig8_mfpca.png"))
+```
+
+## Reliability-adjusted values and intervals
+
+Shrinkage (@eq-shrink) helps most where reliability is low and days are few: with one random day, the root-mean-square distance to the reference falls by `r f(-SUB$rmse_change_pct_random[[CV]][["1"]], 0)`% for CV, `r f(-SUB$rmse_change_pct_random[[SD]][["1"]], 0)`% for SD, `r f(-SUB$rmse_change_pct_random[[DIST]][["1"]], 0)`% for the distribution and `r f(-SUB$rmse_change_pct_random[[MG]][["1"]], 0)`% for mean glucose; with `r dmax` days the gain is `r rng(sapply(c(MG, SD, CV, DIST), function(m) -SUB$rmse_change_pct_random[[m]][[as.character(dmax)]]), 0)`%.
+
+The common-variance interval (A) is close to nominal on average (`r rng(sapply(interval_metrics, function(m) SUB$coverage_shrunk_d2[[m]]$random))` with two random days) but not for everyone: coverage is `r rng(covvar$low)` in the most stable third and only `r rng(covvar$high)` in the most variable third (five interval metrics, leave-one-out). One shared $\sigma_e^2$ makes the interval too wide for stable people and too narrow for variable ones.
+
+Person-specific variances fix this to different degrees (@fig-pv in the appendix). The own variance from 2–4 days (B) is too noisy: coverage drops to `r rng(pvS[method == "B"]$coverage)`. A $t$ quantile (Bt) restores coverage for mean glucose, SD and CV, but at $d = 2$ the intervals are `r rng(pvS[method == "Bt" & d == 2]$width_vs_A, 1)` times as wide as A: formally correct, practically useless. Pooling towards a common prior (C1) changes little. Pooling towards a level-dependent prior (C2) is the best compromise: at $d = 4$ the gap for mean glucose falls from `r f(PV[[MG]]$A$tertile_gap)` (A) to `r f(PV[[MG]]$C2$tertile_gap)` and for TIR from `r f(PV[[TIR]]$A$tertile_gap)` to `r f(PV[[TIR]]$C2$tertile_gap)`, with narrower intervals (`r f(PV[[MG]]$C2$width_vs_A)` and `r f(PV[[TIR]]$C2$width_vs_A)` of the width of A).
+
+Two problems remain (@fig-coverage, @tbl-intervals). First, day deviations are heavy-tailed (excess kurtosis up to `r f(CAL$max_kurtosis, 1)`, fitted $t$ degrees of freedom `r rng(tails$nu, 0)`), but $t$ components (C2-t) change coverage by at most `r f(100 * calS[, .(diff = abs(coverage[method == "C2-t"] - coverage[method == "C2"])), by = .(metric, scheme, d)][, max(diff)], 1)` percentage points, because at the 95% level a $t$ distribution with the same variance has almost the same quantile. Second, and more important, model-based intervals under-cover with consecutive days: for four consecutive days of mean glucose, coverage is `r f(CAL$d4[[MG]]$consecutive$A$coverage)` for A and `r f(CAL$d4[[MG]]$consecutive$C2$coverage)` for C2. The calibration factor measures this directly. For random days it is close to one for mean glucose, SD and CV (`r rng(qcal[metric %in% c(MG, SD, CV) & scheme == "random" & d == 4]$qcal)` at $d = 4$), so C2 is nearly calibrated; for consecutive days of level metrics it rises to `r rng(qcal[metric %in% c(MG, TIR, TAR) & scheme == "consecutive" & d == 4]$qcal)`. After calibration (C2-cal), coverage on held-out participants is `r rng(calS[method == "C2-cal"]$coverage, 3)` for every metric, $d = 1, \dots, `r dmax`$ and both ways of choosing days. At $d = 4$ the absolute stable–variable gap is smaller than with A for every metric (consecutive mean glucose: `r f(CAL$d4[[MG]]$consecutive[["C2-cal"]]$gap)` against `r f(CAL$d4[[MG]]$consecutive$A$gap)`), although it does not vanish. Honest coverage on consecutive days costs width (up to `r f(max(calS[method == "C2-cal" & scheme == "consecutive"]$width_vs_A), 2)` times A, for TAR), whereas for random days C2-cal is narrower than A for mean glucose and TIR. For TAR the gap turns negative at $d = 3$–4: people who rarely exceed 180 mg/dL become slightly under-covered, a sign that the model is approximate for bounded metrics.
+
+```{r}
+#| label: fig-coverage
+#| fig-cap: "95% intervals for the habitual value, evaluated on held-out participants (5-fold cross-validation). Top: coverage of the reference (dotted: 0.95); middle: coverage gap between the most stable and the most variable third of participants (0 = equal for all); bottom: mean width relative to method A. Solid lines: random days; dashed: consecutive days. A: common day-to-day variance; C2: partially pooled person-specific variance with a level-dependent prior; C2-cal: C2 with a multiplier calibrated on training participants."
+#| fig-alt: "A grid of line charts with five columns (mean glucose, SD, CV, TIR, TAR) and three rows (coverage, gap, width ratio) against the number of days used, for methods A, C2 and C2-cal and for random and consecutive days. In the coverage row, C2-cal stays close to the nominal line everywhere, while A and C2 fall clearly below it for consecutive days of mean glucose, TIR and TAR. In the gap row, A has the largest gaps and C2-cal mostly the smallest. In the width row, C2 is narrower than A, and C2-cal is wider than A for consecutive days of mean glucose and TAR."
+#| out-width: "100%"
+include_graphics(fig("fig6_coverage_methods.png"))
+```
+
+```{r}
+#| label: tbl-intervals
+#| tbl-cap: "Interval methods at d = 4 days on held-out participants: coverage of the reference, coverage in the stable / variable third of participants, and mean width relative to method A, for random and consecutive days."
+s4 <- calS[d == 4 & method %in% c("A", "C2", "C2-cal")]
+s4[, metric := factor(metric, levels = interval_metrics)][, method := factor(method, levels = c("A", "C2", "C2-cal"))]
+w <- dcast(s4, metric + method ~ scheme, value.var = c("coverage", "stable", "variable", "width_vs_A"))
+setorder(w, metric, method)
+kable(data.frame(
+  Metric = ifelse(duplicated(w$metric), "", sub(" \\(%\\)", "", sub("70-180", "70–180", as.character(w$metric)))),
+  Method = as.character(w$method),
+  `Random: cover` = f(w$coverage_random, 3),
+  `stable / variable` = sprintf("%.2f / %.2f", w$stable_random, w$variable_random),
+  width = f(w$width_vs_A_random),
+  `Consec.: cover` = f(w$coverage_consecutive, 3),
+  `stable / variable ` = sprintf("%.2f / %.2f", w$stable_consecutive, w$variable_consecutive),
+  `width ` = f(w$width_vs_A_consecutive),
+  check.names = FALSE), align = "llrrrrrr")
+```
+
+## A calibrated band for the whole distribution
+
+The distributional biomarker behaves like the scalar ones (@fig-band, @tbl-band). A pointwise band ($\pm 1.96$ at each $\tau$) covers `r rng(bandS[method == "A-pw"]$pw_cover)` of individual points but contains the *whole* reference quantile function in only `r rng(bandS[method == "A-pw"]$sim_cover)` of cases (`r f(BAND$d4$consecutive[["A-pw"]]$variable)` in the most variable third). Calibrating the multiplier on the maximum standardized deviation restores simultaneous coverage to `r rng(bandS[method != "A-pw"]$sim_cover)` for every $d$ and both ways of choosing days; the multiplier, `r rng(bandS[method != "A-pw"]$mult, 1)` instead of 1.96, is the price of a claim about a whole function, and at $d = 4$ it is larger for consecutive than for random days (A-cal: `r f(BAND$d4$consecutive[["A-cal"]]$mult)` against `r f(BAND$d4$random[["A-cal"]]$mult)`). With the person-specific scale (C2-cal) the stable–variable gap is `r rng(bandS[method == "C2-cal"]$gap)` against `r rng(bandS[method == "A-cal"]$gap)` for the common scale, and the band is `r pc(1 - BAND$d4$consecutive[["C2-cal"]]$width_vs_Acal)` narrower at four consecutive days. @fig-bandex in the appendix shows two examples.
+
+```{r}
+#| label: fig-band
+#| fig-cap: "Bands for a person's glucose distribution (quantile function) on held-out participants. Left: simultaneous coverage, i.e. the share of cases in which the whole reference quantile function lies inside the band (dotted: 0.95). Middle: gap between the most stable and the most variable third. Right: mean band width relative to A-cal. A-pw: common scale, pointwise ±1.96; A-cal: common scale, calibrated simultaneous multiplier; C2-cal: person-specific scale, calibrated."
+#| fig-alt: "Three line charts against the number of days used. Left: the simultaneous coverage of the pointwise band A-pw is far below the nominal line, while A-cal and C2-cal are close to it. Middle: the stable minus variable gap is largest for A-pw, intermediate for A-cal and smallest for C2-cal. Right: C2-cal bands are narrower than A-cal bands, increasingly so with more days."
+#| out-width: "100%"
+include_graphics(fig("fig7_distribution_band.png"))
+```
+
+```{r}
+#| label: tbl-band
+#| tbl-cap: "Bands for the distributional biomarker at d = 4 on held-out participants: simultaneous and pointwise coverage, simultaneous coverage in the stable / variable third, multiplier and mean width relative to A-cal."
+b4 <- bandS[d == 4][, method := factor(method, levels = c("A-pw", "A-cal", "C2-cal"))]
+setorder(b4, scheme, method)
+b4 <- b4[order(-(scheme == "random"))]
+kable(data.frame(
+  Days = ifelse(duplicated(b4$scheme), "", b4$scheme), Method = as.character(b4$method),
+  `Simultaneous` = f(b4$sim_cover, 3), `Pointwise` = f(b4$pw_cover, 3),
+  `Stable / variable` = sprintf("%.2f / %.2f", b4$stable, b4$variable),
+  Multiplier = f(b4$mult), `Width / A-cal` = f(b4$width_vs_Acal),
+  check.names = FALSE), align = "llrrrrr")
+```
+
+## Adjustment does not change the association with HbA1c
+
+CGM adds much to the prediction of HbA1c (@fig-ladder): the leave-one-out $R^2$ rises from `r f(LAD$r2_all_days$M1)` with age, sex and BMI (M1) to `r f(LAD$r2_all_days[["M2 raw"]])` with mean glucose and CV (M2; difference `r f(LAD$r2_diff_all_days[["M2 raw - M1"]]$mean)`, 95% CI `r f(LAD$r2_diff_all_days[["M2 raw - M1"]]$lo)` to `r f(LAD$r2_diff_all_days[["M2 raw - M1"]]$hi)`). The distribution adds nothing beyond them (M3 − M2: `r f(LAD$r2_diff_all_days[["M3 raw - M2 raw"]]$mean, 3)`, CI `r f(LAD$r2_diff_all_days[["M3 raw - M2 raw"]]$lo, 3)` to `r f(LAD$r2_diff_all_days[["M3 raw - M2 raw"]]$hi, 3)`). Shorter monitoring lowers $R^2$ only moderately (`r f(LAD$mean_r2_by_scenario$equal2[["M2 raw"]])` with two days, `r f(LAD$mean_r2_by_scenario$unequal[["M2 raw"]])` with unequal wear).
+
+Adjustment does not help at the population level. With equal days, common-variance shrinkage is the same affine map for everyone, which a regression absorbs exactly (M2 adj-A and M2 raw agree to `r formatC(LAD$equal2_max_abs_diff_adjA_raw, format = "e", digits = 0)`, a built-in check of the code). With unequal wear, adj-A changes $R^2$ by `r f(LAD$unequal_paired[["M2 adj-A - M2 raw"]]$mean, 3)` on average (better in `r pc(LAD$unequal_paired[["M2 adj-A - M2 raw"]]$share_better)` of repetitions), and by `r f(LAD$unequal_paired[["M3 adj-A - M3 raw"]]$mean, 3)` for the distribution. The person-specific version is worse, `r f(LAD$unequal_paired[["M2 adj-C2 - M2 raw"]]$mean, 3)` (better in `r pc(LAD$unequal_paired[["M2 adj-C2 - M2 raw"]]$share_better)`), because a variance estimated from a few days makes the point estimate noisier.
+
+```{r}
+#| label: fig-ladder
+#| fig-cap: "Prediction of HbA1c. (A) Leave-one-participant-out R² of the model ladder for three wear scenarios; for all days the bars are participant-bootstrap 95% intervals, for the other scenarios 2.5–97.5 percentiles over repetitions. (B) Paired change in R² from adjustment, unequal-wear scenario (100 repetitions; dot: mean)."
+#| fig-alt: "Panel A: dot-and-interval plot of leave-one-out R squared for six models under three scenarios. M1, the clinical model, is low with a very wide interval; all M2 and M3 variants are much higher and similar to each other, slightly lower for M2 adjusted with C2 and for the two-day scenario. Panel B: violin plots of the change in R squared from adjustment; adj-A minus raw is centred on zero for both M2 and M3, while adj-C2 minus raw is centred below zero with a long lower tail."
+#| out-width: "100%"
+include_graphics(fig("fig9_ladder.png"))
+```
+
+
+
+
+
+# Discussion
+
+## Answer to the research question
+
+Yes, the uncertainty caused by finite monitoring can be built into a CGM biomarker in a way that can be checked. The *value* is the reliability-adjusted estimate (@eq-shrink), whose weight is the reliability of the observed days. The *uncertainty* is an interval with a partially pooled, person-specific day-to-day variance and a multiplier calibrated on other people; on held-out participants it covers `r rng(calS[method == "C2-cal"]$coverage)` for every metric and number of days, with random or consecutive days, and it is fairer across stable and variable people than a common-variance interval. For the whole distribution, the same idea gives a calibrated simultaneous band. We therefore propose that a CGM biomarker be reported as **(value, calibrated 95% interval, number of days, reliability)**; the last two make the interval interpretable and let studies with different wear times be compared.
+
+## Interpretation
+
+Three findings shape this recommendation. First, "how many days?" has different answers for level and variability, and depends on the population: in this mixed cohort CV needs three days, but within a single diagnostic group, where people are more alike, it would need `r rng(sapply(unlist(icc[metric == CV, .(icc_Normoglycemic, icc_Prediabetes, icc_T2D)]), function(r) ceiling(N$reliability_mfpca$target / (1 - N$reliability_mfpca$target) * (1 - r) / r)), 0)`. A recommended duration is only meaningful together with the population it was derived in [@camerlingo2022]. Second, the exchangeable-day assumption fails in a specific way: glucose level drifts across consecutive days, so independent-day formulas are optimistic for level metrics, while daily shape behaves as exchangeable. Calibration on other people handles this empirically, and the calibration factor (up to `r f(max(qcal[scheme == "consecutive" & metric %in% c(MG, TIR, TAR)]$qcal))` for consecutive level metrics) measures how much information consecutive days lose. Third, the distribution is a reliable person-level object (ICC `r f(ICC(DIST))`), much more than the clock-time curve (`r f(MF$curves$ficc)`), consistent with the low reproducibility of daily profiles reported by @matabuena2023reproducibility; it does not, however, predict HbA1c better than mean glucose and CV here.
+
+The HbA1c ladder is a useful negative result. Shrinkage with equal days cannot change a regression, and with unequal days its effect was negligible because the main predictor, mean glucose, is reliable from one day; person-specific weights even hurt point prediction. The value of reliability adjustment therefore lies in *individual-level* uncertainty: telling a clinician or participant how sure we are about their number, and flagging people whose few days do not support a confident statement.
+
+## Limitations
+
+The sample is small (`r D$n_analysed` people), so bootstrap intervals are wide and the consecutive-day effect is consistent in direction rather than significant in any single test. Each person has only `r days_rng` days, which limits the estimate to at most `r dmax` days with a disjoint reference of `r min(ndays) - dmax` to `r max(ndays) - 1` days; long-term stability over months cannot be studied. The data come from one cohort and one sensor, and breakfasts and lunches followed a protocol designed to cover a range of macronutrient contents [@physionet2025], which adds planned variation to the day-to-day differences. The day of the week is not recoverable: dates were shifted by more than a year for de-identification [@physionet2025], and nothing in the data preserves the weekday (record start days are uniform over the week, $\chi^2$ test $p = `r f(N$reliability_mfpca$start_weekday_chisq_p)`$; records span `r min(N$reliability_mfpca$start_years)`–`r max(N$reliability_mfpca$start_years)`; `r pc(N$reliability_mfpca$breakfasts_on_weekend_share)` of protocol breakfasts fall on a "weekend", close to 2/7). TBR was left out of the interval models because `r n_never_low` of `r D$n_analysed` people never had a valid day with a reading below `r C$tir_low` mg/dL and only `r n_low3` had three or more; generalized FPCA of binary below-range curves [@crainiceanu2024, §3.2] is the appropriate tool for data with frequent hypoglycaemia, such as type 1 diabetes. The calibration multiplier is computed on the participants who also fitted C2, which makes it mildly optimistic; a three-way split would remove this but is costly with `r D$n_analysed` people. Dependence between consecutive days is absorbed by calibration rather than modelled; a day-of-wear trend or autoregressive term would make intervals transferable to other wear lengths. Finally, the reconstruction of native readings keeps `r n_noninteger` interpolated values from isolated one-row runs (`r pc(n_noninteger / D$n_native_readings_all, 2)` of readings), with negligible effect.
+
+## Conclusion
+
+A CGM biomarker computed from a few days is an estimate, and its uncertainty depends on the number of days and on the person. Simple variance-component tools tell us how many days are needed; partial pooling of day-to-day variances and calibration on other people turn the estimate into a value with an interval that is close to nominal for most people. Reporting (value, interval, days, reliability) is a small change that makes CGM biomarkers interpretable at the level at which they are used, the individual.
+
+# Data and code availability {.unnumbered}
+
+
+The data are CGMacros v1.0.0 from PhysioNet, <https://doi.org/10.13026/3z8q-x658> [@physionet2025], used under its licence (CC BY-NC-SA 4.0); they are not redistributed. All code, the configuration and the software environment are at <https://github.com/VadimG2/cgm_reliability_p1>. After installing pixi, the command `pixi run reproduce` downloads and checksums the data, runs the analysis and renders this paper; every number, table and figure is computed or read by code when the paper renders.
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
+
+# Appendix {.unnumbered}
+
+## Software versions {.unnumbered}
+
+```{r}
+#| label: tbl-software
+#| tbl-cap: "Software used to render this paper (read at render time)."
+pk <- c("knitr", "rmarkdown", "data.table", "ggplot2", "patchwork", "jsonlite", "yaml", "digest")
+quarto_v <- Sys.getenv("QUARTO_VERSION")
+if (!nzchar(quarto_v)) quarto_v <- tryCatch(system2("quarto", "--version", stdout = TRUE)[1], error = function(e) "unknown")
+ver <- function(p) tryCatch(as.character(packageVersion(p)), error = function(e) "not installed")
+rt <- tryCatch(fread("../results/runtime.csv"), error = function(e) NULL)
+kable(data.frame(
+  Software = c("R", "Platform", paste("R package", pk), "Quarto", "Analysis run time (scripts 01–08)"),
+  Version = c(R.version.string, R.version$platform, sapply(pk, ver), quarto_v,
+              if (is.null(rt)) "unknown" else sprintf("%.0f s", rt[step == "total"]$seconds)),
+  check.names = FALSE), row.names = FALSE)
+```
+
+## Supplementary figures {.unnumbered}
+
+```{r}
+#| label: fig-groupcurves
+#| fig-cap: "Daily glucose by clock time. (A) Average day of each participant; (B) group mean functions with pointwise 95% participant-bootstrap bands. Grey area: 70–180 mg/dL."
+#| fig-alt: "Two panels of glucose against clock time over 24 hours, coloured by group. Panel A shows one thin line per participant; type 2 diabetes participants are generally higher and several have large morning peaks. Panel B shows the three group means with bands: the normoglycaemic group is lowest and flattest, prediabetes is intermediate, and type 2 diabetes is highest with a pronounced peak in the morning."
+#| out-width: "100%"
+include_graphics(fig("fig2_group_curves.png"))
+```
+
+```{r}
+#| label: fig-pv
+#| fig-cap: "Person-specific day-to-day variance, random days, leave-one-participant-out. Top: coverage gap between the most stable and the most variable third; bottom: overall coverage (dashed: 0.95). A: common variance; B: own variance, normal quantile; Bt: own variance, t quantile; C1: partial pooling; C2: partial pooling with a level-dependent prior."
+#| fig-alt: "Two rows of line charts for five metrics against the number of days used. Top row, the gap: A stays roughly constant and positive; C2 decreases with more days; B and Bt are near zero or negative. Bottom row, coverage: A, C1 and C2 are near the nominal line; Bt is near it for mean glucose, SD and CV but lower for TIR and TAR; B is far below and improves with more days."
+#| out-width: "100%"
+include_graphics(fig("figS6_person_variance_methods.png"))
+```
+
+```{r}
+#| label: fig-bandex
+#| fig-cap: "The distributional biomarker from the first two days of the record, for the most stable (left) and the most variable (right) participant: raw two-day barycentre (grey), adjusted quantile function (orange), reference from the other days (dashed), and calibrated bands with common (A-cal, grey) and person-specific (C2-cal, orange) scale. On the right the first two days are lower than the rest and the reference leaves both bands, one of the expected 5% of misses."
+#| fig-alt: "Two panels of glucose against probability level tau. Left, the most stable participant: the adjusted and raw curves lie on the dashed reference, the grey A-cal band is wide and the orange C2-cal band is clearly narrower, and both contain the reference. Right, the most variable participant: both bands are similar and wide, and the dashed reference lies above the bands for most of the range of tau."
+#| out-width: "100%"
+include_graphics(fig("fig7b_distband_examples.png"))
+```
